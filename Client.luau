@@ -1,5 +1,5 @@
 --=====================================================================
---  Hinoki Client v4  (executor side)
+--  Hinoki Roblox Client v4  (executor side)
 --  ---------------------------------------------------------------
 --    inspect    read object tree
 --    decompile  script decompiler (list/source/search/bundle/info)
@@ -8,6 +8,8 @@
 --    analyze    overview/player/world/tree/gui/nearby/interactables/remotes/scripts
 --    action     movement, GUI, chat, properties, control, spy_*
 --    code       execute Luau (can be disabled in Settings)
+--
+--  UI: Right Shift (Status / Spy / Chat / Settings + output).
 --=====================================================================
 
 local HttpService = game:GetService("HttpService")
@@ -2943,7 +2945,7 @@ local SETTING_DEFAULTS = {
     memoryEnabled = true,
     memoryLearn = true,
     chatContext = true,
-    defaultMode = "default",
+    defaultMode = "skibidi",
     apiDump = true,
     theme = "dark",
     agentMaxSteps = 6,
@@ -3300,6 +3302,64 @@ local function toggleWindow(win)
 end
 
 --=====================================================================
+--  SCROLLABLE TEXT  (AI answers, Help page, Memory detail - anything that is
+--  a single block of prose that can get longer than the window)
+--=====================================================================
+
+local TextService = game:GetService("TextService")
+
+-- a ScrollingFrame with one word-wrapped TextLabel, where the canvas size is
+-- computed explicitly from the measured text height. AutomaticCanvasSize
+-- alone is unreliable here once the window itself can be resized (the text
+-- needs to re-wrap and the canvas needs to grow/shrink with it).
+function UI.makeScrollText(parent, textColor)
+    local scroll = mk("ScrollingFrame", {
+        Size = UDim2.new(1, -8, 1, -8),
+        Position = UDim2.fromOffset(4, 4),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 6,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+    }, parent)
+
+    local label = mk("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(4, 4),
+        Size = UDim2.new(1, -8, 0, 0),
+        Font = Enum.Font.Code,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true,
+        TextColor3 = textColor or Color3.fromRGB(205, 212, 225),
+        Text = "",
+    }, scroll)
+
+    local holder = { scroll = scroll, label = label }
+
+    function holder.resize()
+        local width = math.max(scroll.AbsoluteSize.X - 10, 60)
+
+        local ok, size = pcall(function()
+            return TextService:GetTextSize(label.Text, label.TextSize, label.Font, Vector2.new(width, 1000000))
+        end)
+
+        local height = (ok and size and size.Y or 20) + 14
+        label.Size = UDim2.new(1, -10, 0, height)
+        scroll.CanvasSize = UDim2.new(0, 0, 0, height + 8)
+    end
+
+    function holder.setText(text)
+        label.Text = tostring(text)
+        holder.resize()
+    end
+
+    track(scroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(holder.resize))
+
+    return holder
+end
+
+--=====================================================================
 --  LOG / CHAT ROWS
 --=====================================================================
 
@@ -3355,8 +3415,32 @@ function UI.nextChatOrder()
     return UI.chatSeq
 end
 
-function UI.addMessage(author, text, color)
+-- CHAT FILTER: lets the person hide a category of rows (e.g. other players'
+-- messages, or everything the bot said into the game chat) without losing them
+UI.chatFilter = { you = true, ai = true, player = true, out = true, cmd = true, sys = true }
+UI.chatRowCategory = setmetatable({}, { __mode = "k" })
+
+local function chatCategory(author)
+    if author == "you" or author == "ai" or author == "out" or author == "cmd" or author == "sys" then
+        return author
+    end
+    return "player"
+end
+
+function UI.applyChatFilter()
+    if not UI.chatList then return end
+    for _, row in ipairs(UI.chatList:GetChildren()) do
+        local category = UI.chatRowCategory[row]
+        if category then
+            row.Visible = UI.chatFilter[category] ~= false
+        end
+    end
+end
+
+function UI.addMessage(author, text, color, category)
     if not UI.built or not UI.chatList then return end
+
+    category = category or chatCategory(author)
 
     local row = mk("TextLabel", {
         BackgroundTransparency = 1,
@@ -3370,7 +3454,10 @@ function UI.addMessage(author, text, color)
         TextColor3 = color or Color3.fromRGB(220, 225, 235),
         Text = "[" .. author .. "] " .. tostring(text),
         LayoutOrder = UI.nextChatOrder(),
+        Visible = UI.chatFilter[category] ~= false,
     }, UI.chatList)
+
+    UI.chatRowCategory[row] = category
 
     UI.trimChat()
     UI.scrollChat()
@@ -3396,7 +3483,10 @@ function UI.addCode(header, code)
         Size = UDim2.new(1, -8, 0, 0),
         AutomaticSize = Enum.AutomaticSize.Y,
         LayoutOrder = UI.nextChatOrder(),
+        Visible = UI.chatFilter.ai ~= false,
     }, UI.chatList)
+
+    UI.chatRowCategory[holder] = "ai"
 
     mk("UIListLayout", {
         Padding = UDim.new(0, 2),
@@ -3559,6 +3649,26 @@ function UI.askAI(text, system, history, component, temperature)
 end
 
 -- chat with mode presets + per-player memory (all handled client side, no bridge)
+-- short "what we already know about this player" blurb, shared by the
+-- conversational chat modes, the engineer chat persona, and the !ai agent
+function UI.memoryBlurb(sender)
+    if not UI.settings.memoryEnabled or not sender or sender == "" then return "" end
+
+    local entry = Memory.get(sender)
+    if entry.summary == "" and #entry.facts == 0 then return "" end
+
+    local lines = { "KNOWN ABOUT " .. sender .. " (from earlier memory, optional context):" }
+    if entry.summary ~= "" then lines[#lines + 1] = "- Summary: " .. entry.summary end
+
+    if #entry.facts > 0 then
+        local facts = {}
+        for i = math.max(1, #entry.facts - 7), #entry.facts do facts[#facts + 1] = entry.facts[i] end
+        lines[#lines + 1] = "- Facts:\n  * " .. table.concat(facts, "\n  * ")
+    end
+
+    return table.concat(lines, "\n")
+end
+
 function UI.converse(message, player, opts)
     opts = opts or {}
 
@@ -3583,6 +3693,67 @@ function UI.converse(message, player, opts)
     return reply, reason, meta, mode
 end
 
+-- persona for the Chat tab and "!chat": a direct, professional engineer /
+-- offensive-security assistant, NOT one of the playful Modes personas.
+-- It still has the same tools as "!ai" available, but is told to only reach
+-- for them when the message actually needs game data or a change in-game.
+UI.ENGINEER_SYSTEM_PROMPT = table.concat({
+"You are a professional software engineer and offensive-security assistant",
+"embedded in a Roblox client tool. You are precise, direct and technical --",
+"not playful, not roleplaying a character, no jokes or slang.",
+"",
+"You have tools that can read and modify the currently running Roblox game:",
+"analyze (read game/player/world state), decompile (read scripts), remotespy",
+"(watch remote traffic), remote (fire/invoke remotes), inspect (read the",
+"instance tree), action/control (move, click, set properties, run Luau).",
+"",
+"Only reach for a tool when the user's message genuinely requires reading",
+"from, or changing, the running game (e.g. \"what does this remote do\",",
+"\"decompile X\", \"show me the loot table\", \"set my walkspeed to 50\"). For",
+"general questions, explanations, code help, or casual conversation, just",
+"answer directly from your own knowledge -- do not use a tool you do not need.",
+"",
+"If, and only if, this specific message needs a tool, reply with EXACTLY this",
+"JSON and nothing else (no prose, no code fence):",
+'{"use_tools": true, "request": "<a precise restatement of what to look up or do>"}',
+"",
+"Otherwise just answer the message directly, in plain prose, in the language",
+"it was written in. Be concise and technically accurate.",
+}, "\n")
+
+-- used by the Chat tab's plain text box and by "!chat" (NOT by the public
+-- auto-reply to other players, which keeps its Modes-based personality)
+function UI.engineerConverse(message, player, opts)
+    opts = opts or {}
+
+    local system = UI.ENGINEER_SYSTEM_PROMPT
+    local memory = UI.memoryBlurb(player)
+    if memory ~= "" then system = system .. "\n\n" .. memory end
+    if opts.custom and opts.custom ~= "" then system = system .. "\n\n" .. opts.custom end
+
+    local reply, reason = UI.askAI(message, system, opts.history or {}, "main_chat", 0.25)
+    if not reply then return nil, reason end
+
+    local answer = reply
+    local trimmed = reply:gsub("^%s+", ""):gsub("%s+$", "")
+
+    if trimmed:sub(1, 1) == "{" then
+        local ok, data = pcall(json_decode, trimmed)
+        if ok and type(data) == "table" and data.use_tools then
+            local result = Agent.run(tostring(data.request or message), player, UI.ENGINEER_SYSTEM_PROMPT)
+            answer = result.full
+        end
+    end
+
+    Memory.add(player, nil, {
+        { role = "user", content = message },
+        { role = "assistant", content = answer:sub(1, 400) },
+    })
+    Memory.learnAsync(player, message, "main_chat")
+
+    return answer, nil
+end
+
 function UI.sendFromBox()
     if not UI.chatBox then return end
 
@@ -3592,13 +3763,27 @@ function UI.sendFromBox()
 
     UI.addMessage("you", text, Color3.fromRGB(140, 200, 255))
 
+    local lp = Players.LocalPlayer
+    local ownerName = lp and lp.Name or "owner"
+
     if text:sub(1, 1) == "!" then
-        local lp = Players.LocalPlayer
-        Chat.runCommand(text, lp and lp.Name or "owner")
-    else
-        UI.log("ui-chat -> " .. text)
-        Chat.ask(text)
+        Chat.runCommand(text, ownerName)
+        return
     end
+
+    task.spawn(function()
+        local reply, reason = UI.engineerConverse(text, ownerName, { history = UI.chatHistory })
+        if not Janitor.alive then return end
+
+        if reply then
+            UI.addMessage("ai", reply, Color3.fromRGB(160, 230, 170))
+            UI.chatHistory[#UI.chatHistory + 1] = { role = "user", content = text }
+            UI.chatHistory[#UI.chatHistory + 1] = { role = "assistant", content = reply }
+            while #UI.chatHistory > 12 do table.remove(UI.chatHistory, 1) end
+        else
+            UI.addMessage("sys", "chat error: " .. tostring(reason), Color3.fromRGB(255, 150, 150))
+        end
+    end)
 end
 
 function UI.withinDistance(player, studs)
@@ -4233,27 +4418,9 @@ local HELP_TEXT = table.concat({
 }, "\n")
 
 function UI.buildHelpPage(page)
-    local scroll = mk("ScrollingFrame", {
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        ScrollBarThickness = 4,
-        CanvasSize = UDim2.new(0, 0, 0, 0),
-        AutomaticCanvasSize = Enum.AutomaticSize.Y,
-    }, page)
-
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Size = UDim2.new(1, -8, 0, 0),
-        AutomaticSize = Enum.AutomaticSize.Y,
-        Font = Enum.Font.Code,
-        TextSize = 11,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        TextWrapped = true,
-        TextColor3 = Color3.fromRGB(200, 208, 220),
-        Text = HELP_TEXT,
-    }, scroll)
+    UI.helpHolder = UI.makeScrollText(page, Color3.fromRGB(200, 208, 220))
+    UI.helpHolder.label.TextSize = 11
+    UI.helpHolder.setText(HELP_TEXT)
 end
 
 function UI.refreshMemory()
@@ -4305,7 +4472,7 @@ function UI.refreshMemory()
     local entry = UI.memSelected and Memory.data[UI.memSelected]
 
     if not entry then
-        UI.memDetail.Text = "Select a player on the left.\n\nMemory is stored per player name in hinoki_memory.txt."
+        UI.memDetailHolder.setText("Select a player on the left.\n\nMemory is stored per player name in hinoki_memory.txt.")
         return
     end
 
@@ -4323,7 +4490,7 @@ function UI.refreshMemory()
         lines[#lines + 1] = "  - " .. fact
     end
 
-    UI.memDetail.Text = table.concat(lines, "\n"):sub(1, 3000)
+    UI.memDetailHolder.setText(table.concat(lines, "\n"):sub(1, 3000))
 end
 
 function UI.buildMemoryPage(page)
@@ -4358,28 +4525,9 @@ function UI.buildMemoryPage(page)
         BorderSizePixel = 0,
     }, page)
 
-    local detailScroll = mk("ScrollingFrame", {
-        Size = UDim2.new(1, -6, 1, -6),
-        Position = UDim2.fromOffset(3, 3),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        ScrollBarThickness = 4,
-        CanvasSize = UDim2.new(0, 0, 0, 0),
-        AutomaticCanvasSize = Enum.AutomaticSize.Y,
-    }, detailFrame)
-
-    UI.memDetail = mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Size = UDim2.new(1, -6, 0, 0),
-        AutomaticSize = Enum.AutomaticSize.Y,
-        Font = Enum.Font.Code,
-        TextSize = 11,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        TextWrapped = true,
-        TextColor3 = Color3.fromRGB(190, 200, 212),
-        Text = "",
-    }, detailScroll)
+    UI.memDetailHolder = UI.makeScrollText(detailFrame, Color3.fromRGB(190, 200, 212))
+    UI.memDetailHolder.label.TextSize = 11
+    UI.memDetail = UI.memDetailHolder.label
 
     local function button(text, x, width, callback)
         local b = mk("TextButton", {
@@ -4586,8 +4734,45 @@ function UI.build()
         Text = "(no entries yet)",
     }, spyScroll)
 
+    local filterBar = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 20),
+        BackgroundTransparency = 1,
+    }, chatPage)
+
+    local FILTER_CATEGORIES = {
+        { key = "you", label = "You" }, { key = "ai", label = "AI" },
+        { key = "player", label = "Players" }, { key = "out", label = "Out" },
+        { key = "cmd", label = "Cmd" }, { key = "sys", label = "Sys" },
+    }
+
+    for i, cat in ipairs(FILTER_CATEGORIES) do
+        local btn = mk("TextButton", {
+            Size = UDim2.fromOffset(56, 18),
+            Position = UDim2.fromOffset((i - 1) * 60, 0),
+            BorderSizePixel = 0,
+            Font = Enum.Font.Gotham,
+            TextSize = 10,
+            TextColor3 = Color3.fromRGB(225, 225, 235),
+            Text = cat.label,
+        }, filterBar)
+
+        local function paint()
+            btn.BackgroundColor3 = UI.chatFilter[cat.key] ~= false
+                and Color3.fromRGB(52, 70, 92) or Color3.fromRGB(42, 44, 54)
+        end
+
+        btn.MouseButton1Click:Connect(function()
+            UI.chatFilter[cat.key] = not (UI.chatFilter[cat.key] ~= false)
+            paint()
+            UI.applyChatFilter()
+        end)
+
+        paint()
+    end
+
     UI.chatScroll = mk("ScrollingFrame", {
-        Size = UDim2.new(1, 0, 1, -30),
+        Size = UDim2.new(1, 0, 1, -52),
+        Position = UDim2.fromOffset(0, 22),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
         ScrollBarThickness = 4,
@@ -4641,6 +4826,7 @@ function UI.build()
     UI.buildProvidersPage(providersPage)
     UI.buildHelpPage(helpPage)
     UI.tabHooks.Memory = UI.refreshMemory
+    UI.tabHooks.Help = function() UI.helpHolder.resize() end
 
     local outFrame = mk("Frame", {
         Size = UDim2.new(1, -12, 0, 100),
@@ -5810,28 +5996,8 @@ function AIUI.build()
         BorderSizePixel = 0,
     }, main)
 
-    local scroll = mk("ScrollingFrame", {
-        Size = UDim2.new(1, -8, 1, -8),
-        Position = UDim2.fromOffset(4, 4),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        ScrollBarThickness = 6,
-        CanvasSize = UDim2.new(0, 0, 0, 0),
-        AutomaticCanvasSize = Enum.AutomaticSize.Y,
-    }, frame)
-
-    AIUI.body = mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Size = UDim2.new(1, -8, 0, 0),
-        AutomaticSize = Enum.AutomaticSize.Y,
-        Font = Enum.Font.Code,
-        TextSize = 12,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        TextWrapped = true,
-        TextColor3 = Color3.fromRGB(210, 216, 228),
-        Text = "",
-    }, scroll)
+    AIUI.holder = UI.makeScrollText(frame, Color3.fromRGB(210, 216, 228))
+    AIUI.body = AIUI.holder.label
 
     Theme.remap(main)
     AIUI.built = true
@@ -5843,10 +6009,10 @@ function AIUI.show(title, text)
 
     AIUI.lastText = tostring(text)
     AIUI.titleLabel.Text = tostring(title)
-    AIUI.body.Text = AIUI.lastText
     AIUI.status.Text = ""
     AIUI.win.main.Visible = true
     AIUI.win.front()
+    AIUI.holder.setText(AIUI.lastText)
 end
 
 --=====================================================================
@@ -6424,7 +6590,7 @@ function SpyUI.decodeBuffer()
             parts[#parts + 1] = "\nQuestion: Reverse engineer this buffer's layout (field types, sizes, "
                 .. "byte offsets, endianness) using the decompiled script(s) above as a guide to how the "
                 .. "buffer is written/read (look for buffer.writeXX/readXX, string.pack/unpack, or manual "
-                .. "byte math). Then decode what the actual values in this specific buffer most likely mean and return their values."
+                .. "byte math). Then decode what the actual values in this specific buffer most likely mean."
 
             local reply, reason = UI.askAI(table.concat(parts, "\n"), UI.analysisSystem, {}, "spy")
 
@@ -8351,7 +8517,6 @@ end
 --=====================================================================
 
 Chat = {
-    queue = {},
     owners = {},
     log = {},
     recent = {},
@@ -8396,10 +8561,11 @@ function Chat.runCommand(message, sender)
         end
 
         local mode, clean = Modes.extract(rest, Memory.preferredMode(sender))
+        local system = Memory.buildSystem(sender, mode, "", false)
         UI.addMessage("cmd", "!ai -> " .. clean, Color3.fromRGB(200, 180, 255))
 
         task.spawn(function()
-            local answer = Agent.run(clean, sender, mode)
+            local answer = Agent.run(clean, sender, system)
             if not Janitor.alive then return end
 
             UI.addMessage("ai", answer.full, Color3.fromRGB(160, 230, 170))
@@ -8414,12 +8580,15 @@ function Chat.runCommand(message, sender)
 
     elseif cmd == "chat" and rest ~= "" then
         task.spawn(function()
-            local reply, reason = UI.converse(rest, sender, { component = "main_chat" })
+            local reply, reason = UI.engineerConverse(rest, sender, { history = UI.chatHistory })
             if not Janitor.alive then return end
 
             if reply then
                 UI.addMessage("ai", reply, Color3.fromRGB(160, 230, 170))
                 Out.push(reply, false)
+                UI.chatHistory[#UI.chatHistory + 1] = { role = "user", content = rest }
+                UI.chatHistory[#UI.chatHistory + 1] = { role = "assistant", content = reply }
+                while #UI.chatHistory > 12 do table.remove(UI.chatHistory, 1) end
             else
                 UI.addMessage("sys", "chat error: " .. tostring(reason), Color3.fromRGB(255, 150, 150))
             end
@@ -8468,47 +8637,8 @@ function Chat.handleMessage(player, message)
     Chat.runCommand(message, player.Name)
 end
 
-function Chat.ask(text, system)
-    Chat.queue[#Chat.queue + 1] = { text = text, system = system }
-end
-
-function Chat.worker()
-    task.spawn(function()
-        while Janitor.alive do
-            local item = table.remove(Chat.queue, 1)
-
-            if item then
-                local lp = Players.LocalPlayer
-                local reply, reason, meta = UI.converse(item.text, lp and lp.Name or "", {
-                    custom = item.system,
-                    history = UI.chatHistory,
-                    component = "main_chat",
-                })
-
-                if reply then
-                    if meta and meta.provider then
-                        UI.log("chat via " .. tostring(meta.provider)
-                            .. (meta.fallback and " (fallback)" or ""))
-                    end
-                    UI.addMessage("ai", reply, Color3.fromRGB(160, 230, 170))
-                    UI.chatHistory[#UI.chatHistory + 1] = { role = "user", content = item.text }
-                    UI.chatHistory[#UI.chatHistory + 1] = { role = "assistant", content = reply }
-                    while #UI.chatHistory > 12 do table.remove(UI.chatHistory, 1) end
-                else
-                    Chat.state = tostring(reason)
-                    UI.addMessage("sys", "Chat: " .. tostring(reason), Color3.fromRGB(255, 150, 150))
-                    UI.log("chat error: " .. tostring(reason))
-                end
-            end
-
-            task.wait(0.2)
-        end
-    end)
-end
-
 function Chat.init()
     UI.applySettings()
-    Chat.worker()
     UI.log("Chat ready (commands: !ai / !chat / !say / !spy / !stop / !mode / !forget)")
 end
 
@@ -9106,6 +9236,11 @@ local function agentDigest(state)
     lines[#lines + 1] = "Remotes seen: " .. (table.concat(state.remotes, ", "):sub(1, 400))
     lines[#lines + 1] = "Scripts read: " .. (table.concat(state.scripts, ", "):sub(1, 400))
 
+    if state.memory and state.memory ~= "" then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = state.memory
+    end
+
     return table.concat(lines, "\n")
 end
 
@@ -9161,14 +9296,21 @@ local function agentShortReply(text)
     return text ~= "" and text or "done."
 end
 
-function Agent.run(goal, sender, mode)
+-- goal: what to do. sender: player name memory is read/written under.
+-- systemPrompt: persona for the FINAL written answer only (the planner steps
+-- themselves are persona-agnostic, they only reason about tools); pass
+-- Memory.buildSystem(...) for the "!ai" mode persona, or a fixed engineer
+-- prompt for the Chat tab's assistant. May be nil (plain synthesis prompt).
+function Agent.run(goal, sender, systemPrompt)
     if Agent.busy then return { short = "agent busy", full = "agent busy" } end
     Agent.busy = true
     Agent.stopFlag = false
 
-    local state = { goal = goal, step = 0, history = {}, findings = {}, remotes = {}, scripts = {} }
+    local state = {
+        goal = goal, step = 0, history = {}, findings = {}, remotes = {}, scripts = {},
+        memory = UI.memoryBlurb(sender),
+    }
     local maxSteps = math.clamp(tonumber(UI.settings.agentMaxSteps) or 6, 2, 15)
-    local system = Memory.buildSystem(sender, mode, "", false)
 
     for step = 1, maxSteps do
         if Agent.stopFlag or not Janitor.alive then break end
@@ -9243,8 +9385,13 @@ function Agent.run(goal, sender, mode)
         task.wait()
     end
 
+    local synthSystem = AGENT_SYNTH_PROMPT
+    if systemPrompt and systemPrompt ~= "" then
+        synthSystem = systemPrompt .. "\n\n" .. AGENT_SYNTH_PROMPT
+    end
+
     local synth = AI.chat("coder",
-        { { role = "system", content = AGENT_SYNTH_PROMPT },
+        { { role = "system", content = synthSystem },
           { role = "user", content = "Goal: " .. goal .. "\n\nSteps:\n" .. agentDigest(state)
               .. "\n\nFINDINGS:\n" .. agentFindingsText(state) } }, 0.3)
 
@@ -9366,4 +9513,4 @@ track(UserInputService.InputBegan:Connect(function(input, processed)
     end
 end))
 
-print("[HINOKI] Ready.")
+print("[HINOKI] Ready. No bridge, no external agent process -- everything runs in this client.")
