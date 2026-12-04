@@ -1,5 +1,5 @@
 --=====================================================================
---  Hinoki Roblox Client v4  (executor side)
+--  Hinoki Roblox Client v4  (executor side) 2
 --  ---------------------------------------------------------------
 --    inspect    read object tree
 --    decompile  script decompiler (list/source/search/bundle/info)
@@ -79,6 +79,10 @@ end
 function resolveInstance(path)
     if type(path) ~= "string" or path == "" then return nil end
     if path == "game" then return game end
+
+    -- "game.ReplicatedStorage.X" -> "ReplicatedStorage.X"
+    -- GetFullName() never contains a "game." prefix, so strip it if present
+    path = path:gsub("^game%.", "", 1)
 
     local current = game
 
@@ -571,7 +575,7 @@ SERVICES = {
     Lighting            = game:GetService("Lighting"),
     SoundService        = game:GetService("SoundService"),
     Teams               = game:GetService("Teams"),
-    ReplicatedFirst     = game:GetService("ReplicatedFirst"),
+    ReplicatedFirst    = game:GetService("ReplicatedFirst"),
 }
 
 function getProperties(object)
@@ -715,6 +719,7 @@ end
 Decompiler = {}
 
 local function isScriptObject(obj)
+    if type(obj) ~= "userdata" then return false end
     local ok, res = pcall(function() return obj:IsA("LuaSourceContainer") end)
     return ok and res
 end
@@ -852,6 +857,11 @@ function Decompiler.getSource(script)
         if ok and type(src) == "string" and #src > 0 then
             return src, "decompile"
         end
+        -- some executors accept a second argument; try it as fallback
+        local ok2, src2 = pcall(decompile, script, false)
+        if ok2 and type(src2) == "string" and #src2 > 0 then
+            return src2, "decompile"
+        end
     end
 
     -- 2) executor libs, only if present
@@ -894,18 +904,48 @@ function Decompiler.getSource(script)
     return nil, "none"
 end
 
+-- normalize a fullName for comparisons:
+--  * strips a leading "game."
+--  * lowercases it
+local function normalizeFullName(value)
+    local s = tostring(value or "")
+    s = s:gsub("^game%.", "", 1)
+    return s:lower()
+end
+
 function Decompiler.resolve(query)
-    local scripts = Decompiler.collectScripts()
+    query = query or {}
+
     local fullName = query.fullName or query.script
     local path = query.path
     local name = query.name
 
-    if fullName then
-        for _, s in ipairs(scripts) do
-            if s:GetFullName() == fullName then return s end
+    if fullName ~= nil then
+        fullName = tostring(fullName):gsub("^game%.", "", 1)
+    end
+
+    local scripts = Decompiler.collectScripts()
+
+    -- 1) direct instance lookup in the game tree
+    --    (also finds scripts the collectors might miss)
+    if fullName and fullName ~= "" then
+        local inst = resolveInstance(fullName)
+        if inst and isScriptObject(inst) then
+            return inst
         end
     end
 
+    -- 2) exact fullName (case-insensitive)
+    if fullName and fullName ~= "" then
+        local want = fullName:lower()
+        for _, s in ipairs(scripts) do
+            if s:GetFullName():lower() == want then
+                return s
+            end
+        end
+    end
+
+    -- 3) path walk from game root
     if path and #path > 0 then
         local current = game
         local ok = true
@@ -920,9 +960,53 @@ function Decompiler.resolve(query)
         if ok and isScriptObject(current) then return current end
     end
 
-    if name then
+    -- 4) suffix match ("Events.CharacterReplication" matches
+    --    "ReplicatedStorage.Events.CharacterReplication")
+    if fullName and fullName ~= "" then
+        local want = fullName:lower()
+        local matches = {}
         for _, s in ipairs(scripts) do
-            if s.Name == name then return s end
+            local full = s:GetFullName():lower()
+            if #full >= #want and full:sub(-#want) == want then
+                matches[#matches + 1] = s
+            end
+        end
+        if #matches == 1 then
+            return matches[1]
+        elseif #matches > 1 then
+            -- multiple hits -> ambiguous, but better than nothing for
+            -- a sole distinctive ending; prefer the first (game.GetDescendants order)
+            return matches[1]
+        end
+    end
+
+    -- 5) name / last path segment match (only if unique)
+    local simpleName = name
+    if not simpleName and fullName and fullName ~= "" then
+        local parts = splitPath(fullName)
+        simpleName = parts[#parts]
+    end
+
+    if simpleName and simpleName ~= "" then
+        simpleName = tostring(simpleName)
+        local want = simpleName:lower()
+        local matches = {}
+        for _, s in ipairs(scripts) do
+            if s.Name:lower() == want then
+                matches[#matches + 1] = s
+            end
+        end
+        if #matches >= 1 then
+            return matches[1]
+        end
+    end
+
+    -- 6) fullName as direct instance path once more (works for
+    --    non-script objects too, handled by caller)
+    if fullName and fullName ~= "" then
+        local inst = resolveInstance(fullName)
+        if inst then
+            return inst, inst.ClassName
         end
     end
 
@@ -979,12 +1063,65 @@ function Decompiler.handle(query)
 
     -- ---------------- source ----------------
     if mode == "source" then
-        local script = Decompiler.resolve(query)
+        local script, extraClass = Decompiler.resolve(query)
+
         if not script then
+            -- helpful suggestions when nothing matched
+            local needle = tostring(query.fullName or query.script
+                or query.name or ""):lower()
+            needle = needle:gsub("^game%.", "", 1)
+
+            local suggestions = {}
+            if needle ~= "" then
+                for _, s in ipairs(Decompiler.collectScripts()) do
+                    local full = s:GetFullName()
+                    if #full >= #needle and full:lower():sub(-#needle) == needle then
+                        suggestions[#suggestions + 1] = full
+                        if #suggestions >= 10 then break end
+                    end
+                end
+                if #suggestions == 0 then
+                    -- last resort: substring search
+                    for _, s in ipairs(Decompiler.collectScripts()) do
+                        if s:GetFullName():lower():find(needle, 1, true) then
+                            suggestions[#suggestions + 1] = s:GetFullName()
+                            if #suggestions >= 10 then break end
+                        end
+                    end
+                end
+            end
+
             return {
                 success = false,
                 mode = "source",
                 error = "Script not found (check fullName/path/name).",
+                query = query,
+                suggestions = suggestions,
+            }
+        end
+
+        -- target exists but is not a script (e.g. a RemoteEvent)
+        if not isScriptObject(script) then
+            local desc = script.ClassName
+            local fullName = script:GetFullName()
+
+            -- maybe a script with the same name exists nearby
+            local suggestions = {}
+            for _, s in ipairs(Decompiler.collectScripts()) do
+                if s.Name == script.Name then
+                    suggestions[#suggestions + 1] = s:GetFullName()
+                    if #suggestions >= 10 then break end
+                end
+            end
+
+            return {
+                success = false,
+                mode = "source",
+                error = fullName .. " is a " .. desc
+                    .. ", not a script (LuaSourceContainer) — cannot be decompiled.",
+                script = fullName,
+                className = desc,
+                suggestions = suggestions,
             }
         end
 
@@ -1137,5 +1274,3 @@ function Decompiler.handle(query)
 
     return { success = false, error = "Unknown mode: " .. tostring(mode) }
 end
-
---=====================================================================
