@@ -10,12 +10,61 @@ local http_request = http_request
     or (syn and syn.request)
     or (http and http.request)
 
+local genv = (getgenv and getgenv()) or _G
+
+--=====================================================================
+--  EARLY GLOBAL REGISTRATION
+--  Läuft BEVOR irgendeine pcall/debug-Logik fehlschlagen kann.
+--  ─────
+--  Danach existieren Decompilers / Hinoki.Decompilers / genv.Decompilers
+--  garantiert als Tabellen, egal ob die Datei später crasht.
+--  Das ist der Grund, warum externe Skripte vorher "nil.handle" bekamen.
+--=====================================================================
+
+Decompilers = Decompilers or {}
+genv.Decompilers = Decompilers
+_G.Decompilers = Decompilers
+
+Hinoki = Hinoki or {}
+Hinoki.Decompilers = Decompilers
+genv.Hinoki = genv.Hinoki or Hinoki
+genv.Hinoki.Decompilers = Decompilers
+
+-- handle ist von Anfang an CALLABLE — dispatcht auf die echte
+-- Implementation, sobald sie existiert. Verhindert "attempt to call
+-- nil (field 'handle')" und "attempt to index nil with 'handle'" an
+-- JEDER Aufrufstelle, egal in welcher Reihenfolge geladen wird.
+function Decompilers.handle(query)
+    local impl = rawget(Decompilers, "_handle")
+    if type(impl) ~= "function" then
+        return {
+            success = false,
+            mode    = (type(query) == "table" and query.mode) or "source",
+            error   = "decompiler is still loading — try again in one frame",
+        }
+    end
+    local ok, res = pcall(impl, query)
+    if ok then
+        return res
+    end
+    return {
+        success = false,
+        mode    = (type(query) == "table" and query.mode) or "source",
+        error   = "handle threw: " .. tostring(res),
+    }
+end
+
+-- convenience alias (falls dein Bridge das nutzt)
+Decompilers.Decompile = Decompilers.handle
+
+--=====================================================================
+--  HTTP-Check (bleibt original)
+--=====================================================================
+
 if not http_request then
     warn("[HINOKI] HTTP requests are not supported by this executor.")
     return
 end
-
-local genv = (getgenv and getgenv()) or _G
 
 local unpack = table.unpack or unpack
 
@@ -25,19 +74,9 @@ end
 
 Janitor = { conns = {}, guis = {}, alive = true }
 
-function track(conn)
-    Janitor.conns[conn] = true
-    return conn
-end
-
-function untrack(conn)
-    Janitor.conns[conn] = nil
-end
-
-function trackGui(gui)
-    Janitor.guis[#Janitor.guis + 1] = gui
-    return gui
-end
+function track(conn) Janitor.conns[conn] = true; return conn end
+function untrack(conn) Janitor.conns[conn] = nil end
+function trackGui(gui) Janitor.guis[#Janitor.guis + 1] = gui; return gui end
 
 --=====================================================================
 --  Helfer
@@ -45,9 +84,9 @@ end
 
 function scriptRow(s)
     return {
-        name = s.Name,
+        name      = s.Name,
         className = s.ClassName,
-        fullName = s:GetFullName(),
+        fullName  = s:GetFullName(),
     }
 end
 
@@ -94,7 +133,6 @@ local function stripGamePrefix(path)
     return path
 end
 
--- Accepts strings, "game."-prefixed strings, {"Workspace","House"}, or an Instance.
 function resolveInstance(path)
     if isInstanceValue(path) then return path end
 
@@ -108,7 +146,7 @@ function resolveInstance(path)
                 if name == "" or name:lower() == "game" then
                     current = game
                 else
-                    local child = nil
+                    local child
                     if current == game then
                         local ok, svc = pcall(function() return game:GetService(name) end)
                         if ok then child = svc end
@@ -132,12 +170,11 @@ function resolveInstance(path)
 
     local original = path
     path = stripGamePrefix(path)
-
     if path == "" or path:lower() == "game" then return game end
 
     local current = game
     for _, part in ipairs(splitPath(path)) do
-        local child = nil
+        local child
         if current == game then
             local ok, svc = pcall(function() return game:GetService(part) end)
             if ok then child = svc end
@@ -149,9 +186,7 @@ function resolveInstance(path)
             local ok, c = pcall(function() return current:FindFirstChild(part) end)
             if ok then child = c end
         end
-
         if not child then
-            -- dotted / partially resolvable fallback
             local wanted = stripGamePrefix(original)
             local okDesc, desc = pcall(function() return game:GetDescendants() end)
             if okDesc and type(desc) == "table" then
@@ -164,7 +199,6 @@ function resolveInstance(path)
             end
             return nil
         end
-
         current = child
     end
     return current
@@ -179,15 +213,12 @@ function json_decode(text)
         local ok, res = pcall(function() return HttpService:JSONDecode(text) end)
         if ok and res ~= nil then return res end
     end
-
     if type(text) ~= "string" then return nil end
     local pos = 1
     local function skip()
         while pos <= #text and text:sub(pos, pos):match("%s") do pos = pos + 1 end
     end
-
     local parseValue
-
     local function parseString()
         pos = pos + 1
         local out = {}
@@ -196,57 +227,42 @@ function json_decode(text)
             if c == "" then error("json: unterminated string") end
             if c == '"' then pos = pos + 1; break end
             if c == "\\" then
-                local n = text:sub(pos + 1, pos + 1)
-                pos = pos + 2
+                local n = text:sub(pos + 1, pos + 1); pos = pos + 2
                 if n == "n" then out[#out + 1] = "\n"
                 elseif n == "t" then out[#out + 1] = "\t"
                 elseif n == "r" then out[#out + 1] = "\r"
                 elseif n == "u" then
-                    local hex = text:sub(pos, pos + 3)
-                    pos = pos + 4
+                    local hex = text:sub(pos, pos + 3); pos = pos + 4
                     local code = tonumber(hex, 16)
                     out[#out + 1] = code and string.char(code % 256) or "?"
                 else out[#out + 1] = n end
             else
-                out[#out + 1] = c
-                pos = pos + 1
+                out[#out + 1] = c; pos = pos + 1
             end
         end
         return table.concat(out)
     end
-
     parseValue = function()
         skip()
         local c = text:sub(pos, pos)
         if c == "" then return nil end
         if c == "{" then
-            pos = pos + 1
-            local obj = {}
-            skip()
+            pos = pos + 1; local obj = {}; skip()
             if text:sub(pos, pos) == "}" then pos = pos + 1; return obj end
             while true do
-                skip()
-                local key = parseString()
-                skip()
-                pos = pos + 1
-                obj[key] = parseValue()
-                skip()
-                local sep = text:sub(pos, pos)
-                pos = pos + 1
+                skip(); local key = parseString(); skip(); pos = pos + 1
+                obj[key] = parseValue(); skip()
+                local sep = text:sub(pos, pos); pos = pos + 1
                 if sep == "}" then break end
             end
             return obj
         end
         if c == "[" then
-            pos = pos + 1
-            local arr = {}
-            skip()
+            pos = pos + 1; local arr = {}; skip()
             if text:sub(pos, pos) == "]" then pos = pos + 1; return arr end
             while true do
-                arr[#arr + 1] = parseValue()
-                skip()
-                local sep = text:sub(pos, pos)
-                pos = pos + 1
+                arr[#arr + 1] = parseValue(); skip()
+                local sep = text:sub(pos, pos); pos = pos + 1
                 if sep == "]" then break end
             end
             return arr
@@ -260,7 +276,6 @@ function json_decode(text)
         pos = pos + #num
         return tonumber(num)
     end
-
     local ok, value = pcall(parseValue)
     if ok then return value end
     return nil
@@ -326,20 +341,16 @@ function fromJSON(v)
     if type(v) ~= "table" then return v end
     local tag = v.__type
     if tag == "Vector3" then
-        local p = v.value or {}
-        return Vector3.new(p[1] or 0, p[2] or 0, p[3] or 0)
+        local p = v.value or {}; return Vector3.new(p[1] or 0, p[2] or 0, p[3] or 0)
     end
     if tag == "Vector2" then
-        local p = v.value or {}
-        return Vector2.new(p[1] or 0, p[2] or 0)
+        local p = v.value or {}; return Vector2.new(p[1] or 0, p[2] or 0)
     end
     if tag == "CFrame" then
-        local p = v.value or {}
-        return CFrame.new(p[1] or 0, p[2] or 0, p[3] or 0)
+        local p = v.value or {}; return CFrame.new(p[1] or 0, p[2] or 0, p[3] or 0)
     end
     if tag == "Color3" then
-        local p = v.value or {}
-        return Color3.new(p[1] or 0, p[2] or 0, p[3] or 0)
+        local p = v.value or {}; return Color3.new(p[1] or 0, p[2] or 0, p[3] or 0)
     end
     if tag == "UDim2" then
         local p = v.value or {}
@@ -398,16 +409,14 @@ function sanitize(value, depth, seen)
             end
             if tn == "Vector3" then return { __type = "Vector3", value = { value.X, value.Y, value.Z } } end
             if tn == "Vector2" then return { __type = "Vector2", value = { value.X, value.Y } } end
-            if tn == "CFrame"  then
+            if tn == "CFrame" then
                 local p = value.Position
                 return { __type = "CFrame", value = { p.X, p.Y, p.Z } }
             end
-            if tn == "Color3"  then return { __type = "Color3", value = { value.R, value.G, value.B } } end
-            if tn == "UDim2"   then
-                return {
-                    __type = "UDim2",
-                    value = { value.X.Scale, value.X.Offset, value.Y.Scale, value.Y.Offset },
-                }
+            if tn == "Color3" then return { __type = "Color3", value = { value.R, value.G, value.B } } end
+            if tn == "UDim2" then
+                return { __type = "UDim2",
+                         value = { value.X.Scale, value.X.Offset, value.Y.Scale, value.Y.Offset } }
             end
             if tn == "EnumItem" then return { __type = "EnumItem", value = tostring(value) } end
             if tn == "buffer" then
@@ -491,8 +500,7 @@ function httpCall(method, url, body, headers)
     if body then options.Body = json_encode(body) end
     local success, response = pcall(function() return http_request(options) end)
     if not success or not response then
-        warn("[HINOKI] HTTP error:", response)
-        return nil
+        warn("[HINOKI] HTTP error:", response); return nil
     end
     local decoded
     if response.Body and response.Body ~= "" then
@@ -529,12 +537,12 @@ SERVICES = {
 function getProperties(object)
     local properties = {}
     if object:IsA("BasePart") then
-        properties.position    = { object.Position.X, object.Position.Y, object.Position.Z }
-        properties.size        = { object.Size.X, object.Size.Y, object.Size.Z }
-        properties.anchored    = object.Anchored
-        properties.transparency= object.Transparency
-        properties.canCollide  = object.CanCollide
-        properties.material    = tostring(object.Material)
+        properties.position     = { object.Position.X, object.Position.Y, object.Position.Z }
+        properties.size         = { object.Size.X, object.Size.Y, object.Size.Z }
+        properties.anchored     = object.Anchored
+        properties.transparency = object.Transparency
+        properties.canCollide   = object.CanCollide
+        properties.material     = tostring(object.Material)
     elseif object:IsA("Model") then
         properties.primaryPart = object.PrimaryPart and object.PrimaryPart.Name or nil
         properties.childCount  = #object:GetChildren()
@@ -558,7 +566,7 @@ function getProperties(object)
     return properties
 end
 
-local function resolvePath(serviceName, path)
+local function _resolvePath(serviceName, path)
     local current = SERVICES[serviceName]
     if not current then return nil, "Unknown target: " .. tostring(serviceName) end
     for _, name in ipairs(path or {}) do
@@ -572,7 +580,7 @@ end
 function inspectTarget(target, query, method)
     query  = query or {}
     method = method or "GetChildren"
-    local current, err = resolvePath(target, query.path)
+    local current, err = _resolvePath(target, query.path)
     if not current then return { success = false, error = err } end
     if method == "Properties" then
         return {
@@ -597,11 +605,9 @@ function inspectTarget(target, query, method)
         method = "GetChildren"
         pool = current:GetChildren()
     end
-
     local offset = math.max(0, tonumber(query.offset) or 0)
     local limit  = math.clamp(tonumber(query.limit) or 40, 1, 80)
     local withProps = query.withProperties == true
-
     local output = {
         success = true, target = target, path = query.path or {},
         method = method, objects = {}, count = 0, total = #pool,
@@ -624,12 +630,9 @@ function inspectTarget(target, query, method)
 end
 
 --=====================================================================
---  DECOMPILER
+--  DECOMPILER  (Implementation)
+--  Schreibt in die BEREITS existierende Decompilers-Tabelle (siehe oben).
 --=====================================================================
-
--- idempotent: won't clobber the table if something loaded it earlier
-Decompilers = Decompilers or {}
-genv.Decompilers = Decompilers
 
 local function isScriptObject(obj)
     if not obj then return false end
@@ -651,14 +654,14 @@ function Decompilers.collectScripts()
         end
     end
     pcall(function() for _, obj in ipairs(game:GetDescendants()) do add(obj) end end)
-    if type(getnilinstances)    == "function" then
-        pcall(function() for _, obj in ipairs(getnilinstances())    do add(obj) end end)
+    if type(getnilinstances)  == "function" then
+        pcall(function() for _, obj in ipairs(getnilinstances())  do add(obj) end end)
     end
-    if type(getloadedmodules)   == "function" then
-        pcall(function() for _, mod in ipairs(getloadedmodules())   do add(mod) end end)
+    if type(getloadedmodules) == "function" then
+        pcall(function() for _, mod in ipairs(getloadedmodules()) do add(mod) end end)
     end
-    if type(getscripts)         == "function" then
-        pcall(function() for _, scr in ipairs(getscripts())         do add(scr) end end)
+    if type(getscripts)       == "function" then
+        pcall(function() for _, scr in ipairs(getscripts())       do add(scr) end end)
     end
     return list
 end
@@ -686,7 +689,7 @@ local function pseudoDecompile(scriptObj)
     end
     if not closure then return nil end
 
-    -- every debug.* access guarded — this was the line-503 crash
+    -- Jeder debug-Zugriff über pcall — verhindert den line-503-Crash
     local dbg = debug
     local function dbgFn(name)
         if type(dbg) ~= "table" then return nil end
@@ -694,7 +697,6 @@ local function pseudoDecompile(scriptObj)
         if ok and type(fn) == "function" then return fn end
         return nil
     end
-
     local dGetConstants = dbgFn("getconstants")
     local dGetUpvalues  = dbgFn("getupvalues")
     local dGetUpvalue   = dbgFn("getupvalue")
@@ -702,11 +704,9 @@ local function pseudoDecompile(scriptObj)
     local dGetInfo      = dbgFn("info")
 
     local lines = {}
-
     local function walk(fn, depth, label)
         if depth > 3 then return end
         local pad = string.rep("  ", depth)
-
         local consts = {}
         if dGetConstants then
             local ok, t = pcall(dGetConstants, fn)
@@ -718,7 +718,6 @@ local function pseudoDecompile(scriptObj)
                 end
             end
         end
-
         local ups = {}
         if dGetUpvalues then
             local ok, t = pcall(dGetUpvalues, fn)
@@ -733,17 +732,14 @@ local function pseudoDecompile(scriptObj)
                 end
             end
         end
-
         local arity = "?"
         if dGetInfo then
             local ok, a = pcall(dGetInfo, fn, "a")
             if ok then arity = tostring(a) end
         end
-
         lines[#lines + 1] = pad .. "-- " .. label .. " (params: " .. arity .. ")"
         if #consts > 0 then lines[#lines + 1] = pad .. "CONSTANTS: " .. table.concat(consts, ", ") end
         if #ups    > 0 then lines[#lines + 1] = pad .. "UPVALUES: "  .. table.concat(ups,    ", ") end
-
         if dGetProtos then
             local ok, protos = pcall(dGetProtos, fn)
             if ok and type(protos) == "table" then
@@ -751,7 +747,6 @@ local function pseudoDecompile(scriptObj)
             end
         end
     end
-
     walk(closure, 0, "main")
     return table.concat(lines, "\n")
 end
@@ -766,13 +761,10 @@ function Decompilers.getSource(scriptObj)
 
     local function good(src) return type(src) == "string" and #src > 0 end
 
-    -- 1) direct executor decompile
     if type(decompile) == "function" then
         local ok, src = pcall(decompile, scriptObj)
         if ok and good(src) then return src, "decompile" end
     end
-
-    -- 2) executor-specific decompilers
     for _, libName in ipairs({ "syn", "fluxus", "scriptware", "delta", "krnl" }) do
         local lib
         if type(genv[libName]) == "table" then lib = genv[libName] end
@@ -782,12 +774,8 @@ function Decompilers.getSource(scriptObj)
             if ok and good(src) then return src, "decompile-lib" end
         end
     end
-
-    -- 3) Source property
     local okSrc, srcProp = pcall(function() return scriptObj.Source end)
     if okSrc and good(srcProp) then return srcProp, "source" end
-
-    -- 4) bytecode
     if type(getscriptbytecode) == "function" then
         local ok, bc = pcall(getscriptbytecode, scriptObj)
         if ok and type(bc) == "string" and #bc > 0 then
@@ -798,13 +786,10 @@ function Decompilers.getSource(scriptObj)
             end
         end
     end
-
-    -- 5) pseudo-decompile fallback
     local okP, pseudo = pcall(pseudoDecompile, scriptObj)
     if okP and type(pseudo) == "string" and #pseudo > 0 then
         return pseudo, "debug-constants"
     end
-
     return nil, "no decompiler produced source"
 end
 
@@ -818,8 +803,6 @@ end
 
 function Decompilers.resolve(query)
     if query == nil then return nil, "No script query provided." end
-
-    -- direct Instance
     if isInstanceValue(query) then
         if isScriptObject(query) then return query end
         return nil, ("Supplied Instance is a %s, not a LuaSourceContainer"):format(query.ClassName)
@@ -827,7 +810,6 @@ function Decompilers.resolve(query)
 
     local candidates = {}
     local wantedName, wantedClass
-
     local function push(v)
         if type(v) == "string" and v ~= "" then candidates[#candidates + 1] = v end
     end
@@ -842,11 +824,7 @@ function Decompilers.resolve(query)
                 return nil, ("Query.%s is a %s, not a LuaSourceContainer"):format(k, v.ClassName)
             end
         end
-
-        push(query.fullName)
-        push(query.fullname)
-        push(query.full_name)
-
+        push(query.fullName); push(query.fullname); push(query.full_name)
         if type(query.path) == "table" then
             local obj = resolveInstance(query.path)
             if isScriptObject(obj) then return obj end
@@ -856,43 +834,34 @@ function Decompilers.resolve(query)
         elseif type(query.path) == "string" then
             push(query.path)
         end
-
         if type(query.script) == "string" then push(query.script) end
         if type(query.name)  == "string" then
-            wantedName = query.name
-            push(query.name)
+            wantedName = query.name; push(query.name)
         end
         if type(query.className) == "string" then wantedClass = query.className end
     end
 
-    -- exact path via resolveInstance
     for _, cand in ipairs(candidates) do
         local obj = resolveInstance(cand)
         if isScriptObject(obj) then
-            if not wantedClass or obj.ClassName == wantedClass then
-                return obj
-            end
+            if not wantedClass or obj.ClassName == wantedClass then return obj end
         end
     end
 
     local scripts = Decompilers.collectScripts()
 
-    -- fullName match
     for _, cand in ipairs(candidates) do
         local norm = normalizeFullName(cand)
         if norm and norm ~= "" then
             for _, s in ipairs(scripts) do
                 local full = getFullNameSafe(s)
                 if full and normalizeFullName(full) == norm then
-                    if not wantedClass or s.ClassName == wantedClass then
-                        return s
-                    end
+                    if not wantedClass or s.ClassName == wantedClass then return s end
                 end
             end
         end
     end
 
-    -- suffix match (path ends with ...Name)
     for _, cand in ipairs(candidates) do
         local norm = normalizeFullName(cand)
         local tail = norm and norm:match("([^%.]+)$")
@@ -900,15 +869,12 @@ function Decompilers.resolve(query)
             for _, s in ipairs(scripts) do
                 local full = getFullNameSafe(s)
                 if full and #full > #tail and full:sub(-#tail - 1) == "." .. tail then
-                    if not wantedClass or s.ClassName == wantedClass then
-                        return s
-                    end
+                    if not wantedClass or s.ClassName == wantedClass then return s end
                 end
             end
         end
     end
 
-    -- last resort: bare name
     if not wantedName then
         for _, cand in ipairs(candidates) do
             local tail = (normalizeFullName(cand) or ""):match("([^%.]+)$")
@@ -918,14 +884,11 @@ function Decompilers.resolve(query)
     if wantedName then
         for _, s in ipairs(scripts) do
             if s.Name == wantedName then
-                if not wantedClass or s.ClassName == wantedClass then
-                    return s
-                end
+                if not wantedClass or s.ClassName == wantedClass then return s end
             end
         end
     end
 
-    -- report what actually sat at the path
     for _, cand in ipairs(candidates) do
         local obj = resolveInstance(cand)
         if obj then
@@ -933,11 +896,12 @@ function Decompilers.resolve(query)
                 obj.ClassName, getFullNameSafe(obj) or obj.Name)
         end
     end
-
     return nil, "Script not found (checked tree, loaded modules, and name match)."
 end
 
-function Decompilers.handle(query)
+-- Die ECHTE handle-Implementierung. Der frühe Proxy (ganz oben)
+-- dispatcht hierauf sobald _handle existiert.
+Decompilers._handle = function(query)
     query = query or {}
     local mode = query.mode or "source"
 
@@ -953,7 +917,6 @@ function Decompilers.handle(query)
             if keep then rows[#rows + 1] = scriptRow(s) end
         end
         table.sort(rows, function(a, b) return a.fullName < b.fullName end)
-
         local offset = math.max(0, tonumber(query.offset) or 0)
         local limit  = math.clamp(tonumber(query.limit) or 40, 1, 200)
         local slice  = {}
@@ -988,12 +951,12 @@ function Decompilers.handle(query)
         if originalLength > maxChars then source = source:sub(1, maxChars); truncated = true end
         return {
             success = true, mode = "source",
-            script = getFullNameSafe(scriptObj) or scriptObj.Name,
+            script    = getFullNameSafe(scriptObj) or scriptObj.Name,
             className = scriptObj.ClassName,
-            method = method,
-            length = originalLength,
+            method    = method,
+            length    = originalLength,
             truncated = truncated,
-            source = source,
+            source    = source,
         }
     end
 
@@ -1043,10 +1006,10 @@ function Decompilers.handle(query)
         if src then for _ in src:gmatch("\n") do lines = lines + 1 end end
         return {
             success = true, mode = "info",
-            script = getFullNameSafe(scriptObj) or scriptObj.Name,
+            script    = getFullNameSafe(scriptObj) or scriptObj.Name,
             className = scriptObj.ClassName,
-            method = method, length = src and #src or 0, lines = lines,
-            preview = src and trim(src:gsub("^%s+", ""), 600) or nil,
+            method    = method, length = src and #src or 0, lines = lines,
+            preview   = src and trim(src:gsub("^%s+", ""), 600) or nil,
         }
     end
 
@@ -1088,16 +1051,15 @@ function Decompilers.handle(query)
 end
 
 --=====================================================================
---  Bridge wiring
---  Decompilers ist ab hier global abgesichert (genv.Decompilers).
---  Dein bestehender Bridge-Code kann `Decompilers.handle(...)`,
---  `genv.Decompilers.handle(...)` oder `Hinoki.Decompilers.handle(...)`
---  aufrufen — alles landet auf derselben Tabelle.
+--  Final wiring — alle Aliase zeigen auf dieselbe Tabelle
 --=====================================================================
 
-genv.Decompilers = Decompilers
-genv.Hinoki = genv.Hinoki or {}
-genv.Hinoki.Decompilers = Decompilers
+genv.Decompilers              = Decompilers
+_G.Decompilers                = Decompilers
+Hinoki.Decompilers            = Decompilers
+genv.Hinoki                   = genv.Hinoki or {}
+genv.Hinoki.Decompilers       = Decompilers
+
 genv.Hinoki.Inspect     = inspectTarget
 genv.Hinoki.Services    = SERVICES
 genv.Hinoki.Utils = {
@@ -1118,12 +1080,26 @@ function genv.Hinoki.Shutdown()
         end
         Janitor.guis = {}
     end
-    if genv.Hinoki then
-        genv.Hinoki.Bridge = nil
-    end
 end
 
--- Smoke test (kannst du löschen):
+--=====================================================================
+--  So rufst du sie aus (egal ob gleicher Script oder andere Injection)
+--=====================================================================
+--
+--   -- Direkt (gleicher Script / gemeinsame _G):
+--   local res = Decompilers.handle({ fullName = "...", mode = "source" })
+--
+--   -- Aus einem ANDEREN Injection-Script (robust, immer):
+--   local Decompilers = getgenv().Decompilers
+--   local res = Decompilers.handle({ fullName = "...", mode = "source" })
+--
+--   -- Oder über Hinoki:
+--   local res = getgenv().Hinoki.Decompilers.handle({ ... })
+--
+--   -- Und noch kürzer:
+--   local res = getgenv().Decompilers.handle({ fullName = "...", mode = "source" })
+--
+-- Smoke test (auskommentiert):
 -- print(json_encode(Decompilers.handle({
 --     fullName = "ReplicatedStorage.Events.CharacterReplication",
 --     mode     = "source",
