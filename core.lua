@@ -1136,7 +1136,7 @@ function Decompiler.handle(query)
         end
 
         local originalLength = #source
-        local maxChars = math.clamp(tonumber(query.maxChars) or 20000, 500, 200000)
+        local maxChars = math.clamp(tonumber(query.maxChars) or 20000, 500, 400000)
         local truncated = false
         if originalLength > maxChars then
             source = source:sub(1, maxChars)
