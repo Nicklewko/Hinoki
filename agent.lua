@@ -959,7 +959,7 @@ function Agent.run(goal, sender, onProgress)
         goal = goal, step = 0, history = {}, findings = {}, remotes = {}, scripts = {},
         memory = AgentMemory.context(),
     }
-    local maxSteps = math.clamp(tonumber(UI.settings.agentMaxSteps) or 6, 2, 15)
+    local maxSteps = math.clamp(tonumber(UI.settings.agentMaxSteps) or 6, 2, 150)
 
     progress("investigating ...")
 
