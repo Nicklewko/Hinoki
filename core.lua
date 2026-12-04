@@ -895,48 +895,66 @@ function Decompiler.getSource(script)
 end
 
 function Decompiler.resolve(query)
-    local scripts = Decompiler.collectScripts()
+    if type(query) ~= "table" then
+        return nil
+    end
+
     local fullName = query.fullName or query.script
     local path = query.path
     local name = query.name
 
-    print("[DECOMPILER QUERY]", json_encode(query))
-
-    if fullName then
-        for _, s in ipairs(scripts) do
-            if s:GetFullName() == fullName then return s end
-        end
-    end
-
-    if path and #path > 0 then
+    if type(fullName) == "string" and fullName ~= "" then
         local current = game
-        local ok = true
-        for _, part in ipairs(path) do
-            local child = current:FindFirstChild(part)
-            if not child then
-                ok = false
+        local valid = true
+
+        for part in fullName:gmatch("[^%.]+") do
+            current = current:FindFirstChild(part)
+
+            if not current then
+                valid = false
                 break
             end
-            current = child
         end
-        if ok and isScriptObject(current) then return current end
+
+        if valid and current and isScriptObject(current) then
+            return current
+        end
     end
 
-    if name then
-        for _, s in ipairs(scripts) do
-            if s.Name == name then return s end
+    if type(path) == "table" and #path > 0 then
+        local current = game
+
+        for _, part in ipairs(path) do
+            if type(part) ~= "string" then
+                current = nil
+                break
+            end
+
+            current = current:FindFirstChild(part)
+
+            if not current then
+                break
+            end
+        end
+
+        if current and isScriptObject(current) then
+            return current
+        end
+    end
+
+    local scripts = Decompiler.collectScripts()
+
+    for _, script in ipairs(scripts) do
+        if fullName and script:GetFullName() == fullName then
+            return script
+        end
+
+        if name and script.Name == name then
+            return script
         end
     end
 
     return nil
-end
-
-function scriptRow(s)
-    return {
-        name = s.Name,
-        className = s.ClassName,
-        fullName = s:GetFullName(),
-    }
 end
 
 function Decompiler.handle(query)
