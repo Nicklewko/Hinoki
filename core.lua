@@ -3,14 +3,13 @@
 --  ---------------------------------------------------------------
 --    inspect    read object tree
 --    decompile  script decompiler (list/source/search/bundle/info)
---    remotespy  remote spy (start/stop/clear/stats/remotes/summary/log/export/ignore/block)
---    remote     fire/invoke remotes + observe the reaction
+--    remotespy  remote spy
+--    remote     fire/invoke remotes
 --    analyze    overview/player/world/tree/gui/nearby/interactables/remotes/scripts
 --    action     movement, GUI, chat, properties, control, spy_*
---    code       execute Luau (can be disabled in Settings)
+--    code       execute Luau
 --
 --  Spy: the hook does almost nothing (queue), processing runs on Heartbeat.
---  The original is always called -> remotes stay unchanged.
 --  UI: Right Shift (Status / Spy / Chat / Settings + output).
 --=====================================================================
 
@@ -91,7 +90,7 @@ function resolveInstance(path)
     local current = game
 
     for _, part in ipairs(splitPath(path)) do
-        local child
+        local child = nil
 
         if current == game then
             local ok, svc = pcall(function() return game:GetService(part) end)
@@ -720,14 +719,15 @@ end
 --  Uses decompile(script) directly, without requiring executor libs.
 --=====================================================================
 
-Decompiler = {}
+Decompilers = {}
 
 local function isScriptObject(obj)
+    if not obj then return false end
     local ok, res = pcall(function() return obj:IsA("LuaSourceContainer") end)
     return ok and res
 end
 
-function Decompiler.collectScripts()
+function Decompilers.collectScripts()
     local list, seen = {}, {}
 
     local function add(obj)
@@ -853,7 +853,9 @@ local function pseudoDecompile(script)
     return table.concat(lines, "\n")
 end
 
-function Decompiler.getSource(script)
+function Decompilers.getSource(script)
+    if not script then return nil, "nil" end
+
     -- 1) decompile(script) directly
     if type(decompile) == "function" then
         local ok, src = pcall(decompile, script)
@@ -902,62 +904,33 @@ function Decompiler.getSource(script)
     return nil, "none"
 end
 
-function Decompiler.resolve(query)
-    if type(query) ~= "table" then
-        return nil
-    end
+function Decompilers.resolve(query)
+    if type(query) ~= "table" then return nil end
 
     local fullName = query.fullName or query.script
-    local path = query.path
-    local name = query.name
-
+    
+    -- Optimization: try resolveInstance (handles Services and standard paths)
     if type(fullName) == "string" and fullName ~= "" then
-        local current = game
-        local valid = true
-
-        for part in fullName:gmatch("[^%.]+") do
-            current = current:FindFirstChild(part)
-
-            if not current then
-                valid = false
-                break
-            end
+        local obj = resolveInstance(fullName)
+        if obj and isScriptObject(obj) then
+            return obj
         end
-
-        if valid and current and isScriptObject(current) then
-            return current
-        end
+        -- If resolveInstance found a non-script (folder/part), or failed, 
+        -- we fallback to collecting scripts.
+        
+        -- If it failed entirely here, we fall through to fallback loop
     end
-
-    if type(path) == "table" and #path > 0 then
-        local current = game
-
-        for _, part in ipairs(path) do
-            if type(part) ~= "string" then
-                current = nil
-                break
-            end
-
-            current = current:FindFirstChild(part)
-
-            if not current then
-                break
-            end
-        end
-
-        if current and isScriptObject(current) then
-            return current
-        end
-    end
-
-    local scripts = Decompiler.collectScripts()
+    
+    -- Fallback: Collect scripts and find by fullName
+    local scripts = Decompilers.collectScripts()
 
     for _, script in ipairs(scripts) do
-        if fullName and script:GetFullName() == fullName then
+        local okFn, full = pcall(function() return script:GetFullName() end)
+        if okFn and full and full == fullName then
             return script
         end
-
-        if name and script.Name == name then
+        
+        if query.name and script.Name == query.name then
             return script
         end
     end
@@ -965,7 +938,7 @@ function Decompiler.resolve(query)
     return nil
 end
 
-function Decompiler.handle(query)
+function Decompilers.handle(query)
     query = query or {}
     local mode = query.mode or "source"
 
@@ -975,7 +948,7 @@ function Decompiler.handle(query)
         local classFilter = query.className
 
         local rows = {}
-        for _, s in ipairs(Decompiler.collectScripts()) do
+        for _, s in ipairs(Decompilers.collectScripts()) do
             local full = s:GetFullName()
             local keep = true
             if filter and not full:lower():find(filter, 1, true) then keep = false end
@@ -1007,17 +980,17 @@ function Decompiler.handle(query)
 
     -- ---------------- source ----------------
     if mode == "source" then
-        local script = Decompiler.resolve(query)
-        print(query)
+        local script = Decompilers.resolve(query)
+        
         if not script then
             return {
                 success = false,
                 mode = "source",
-                error = "Script not found (check fullName/path/name).",
+                error = "Script not found (check fullName/path/name or ensure it is a LuaSourceContainer).",
             }
         end
 
-        local source, method = Decompiler.getSource(script)
+        local source, method = Decompilers.getSource(script)
         if not source then
             return {
                 success = false,
@@ -1057,7 +1030,7 @@ function Decompiler.handle(query)
 
         local out, used, skipped = {}, 0, 0
 
-        for _, s in ipairs(Decompiler.collectScripts()) do
+        for _, s in ipairs(Decompilers.collectScripts()) do
             local full = s:GetFullName()
             local keep = true
             if filter and not full:lower():find(filter, 1, true) then keep = false end
@@ -1067,7 +1040,7 @@ function Decompiler.handle(query)
                 if #out >= maxScripts or used >= budget then
                     skipped = skipped + 1
                 else
-                    local src, method = Decompiler.getSource(s)
+                    local src, method = Decompilers.getSource(s)
                     if src then
                         local truncated = false
                         local cap = math.min(perScript, budget - used)
@@ -1100,12 +1073,12 @@ function Decompiler.handle(query)
 
     -- ---------------- info ----------------
     if mode == "info" then
-        local script = Decompiler.resolve(query)
+        local script = Decompilers.resolve(query)
         if not script then
             return { success = false, mode = "info", error = "Script not found." }
         end
 
-        local src, method = Decompiler.getSource(script)
+        local src, method = Decompilers.getSource(script)
         local lines = 0
         if src then
             for _ in src:gmatch("\n") do lines = lines + 1 end
@@ -1134,9 +1107,9 @@ function Decompiler.handle(query)
         local maxHits = math.clamp(tonumber(query.maxHits) or 20, 1, 100)
         local hits, scanned = {}, 0
 
-        for _, s in ipairs(Decompiler.collectScripts()) do
+        for _, s in ipairs(Decompilers.collectScripts()) do
             if scanned >= maxScripts or #hits >= maxHits then break end
-            local src = Decompiler.getSource(s)
+            local src = Decompilers.getSource(s)
             if src then
                 scanned = scanned + 1
                 local lineNo = 0
@@ -1166,5 +1139,3 @@ function Decompiler.handle(query)
 
     return { success = false, error = "Unknown mode: " .. tostring(mode) }
 end
-
---=====================================================================
