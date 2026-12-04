@@ -851,8 +851,6 @@ function Decompiler.getSource(script)
         local ok, src = pcall(decompile, script)
         if ok and type(src) == "string" and #src > 0 then
             return src, "decompile"
-        else
-            warn("Decompile err 1")
         end
     end
 
@@ -869,8 +867,6 @@ function Decompiler.getSource(script)
             local ok, src = pcall(lib.decompile, script)
             if ok and type(src) == "string" and #src > 0 then
                 return src, "decompile"
-            else
-                warn("Decompile err 2")
             end
         end
     end
@@ -900,10 +896,11 @@ end
 
 function Decompiler.resolve(query)
     local scripts = Decompiler.collectScripts()
-    print("Scripts: "..tostring(scripts))
     local fullName = query.fullName or query.script
     local path = query.path
     local name = query.name
+
+    print("[DECOMPILER QUERY]", json_encode(query))
 
     if fullName then
         for _, s in ipairs(scripts) do
