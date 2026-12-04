@@ -1254,7 +1254,7 @@ function UI.buildSettingsPage(page)
 
     section("APPEARANCE")
     cycle("theme", "Color theme", Theme.names)
-    number("agentMaxSteps", "!ai agent: max steps", 2, 15)
+    number("agentMaxSteps", "!ai agent: max steps", 2, 150)
 
     section("EXPLORER")
     toggle("apiDump", "Use Roblox API dump for properties")
