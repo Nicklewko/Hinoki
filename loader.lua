@@ -1,17 +1,5 @@
---=====================================================================
---  Hinoki Roblox Client - loader
---  Downloads and runs each module from GitHub via HttpGet + loadstring,
---  in dependency order. Edit BASE_URL below to point at your own repo.
---=====================================================================
+local BASE_URL = "https://github.com/Nicklewko/Hinoki/blob/main/"
 
-local BASE_URL = "https://raw.githubusercontent.com/<user>/<repo>/<branch>/src/"
-
--- load order matters only at the two ends: core.lua must run first (other
--- modules call its helpers immediately, not just from deferred functions),
--- and agent.lua must run last (its startup code calls into every other
--- module directly). Everything in between only touches other modules from
--- inside functions that run later, once all modules are loaded, so their
--- relative order does not matter.
 local MODULES = {
     "core",
     "remote",
