@@ -1,5 +1,6 @@
 -- agent.lua: Chat commands, action dispatcher, the !ai agent loop, startup
 local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
 local genv = (getgenv and getgenv()) or _G
 
 --  CHAT  (polling: commands in, replies out)
