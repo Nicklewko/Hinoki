@@ -55,6 +55,14 @@ end
 --  Helfer
 --=====================================================================
 
+local function scriptRow(s)
+    return {
+        name = s.Name,
+        className = s.ClassName,
+        fullName = s:GetFullName(),
+    }
+end
+
 function trim(text, maxLen)
     text = tostring(text)
     if maxLen and #text > maxLen then
