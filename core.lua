@@ -55,7 +55,7 @@ end
 --  Helfer
 --=====================================================================
 
-local function scriptRow(s)
+function scriptRow(s)
     return {
         name = s.Name,
         className = s.ClassName,
