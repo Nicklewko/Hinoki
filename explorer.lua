@@ -1,5 +1,6 @@
 -- explorer.lua: instance explorer (tree, properties, context menu)
 local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
 local unpack = table.unpack or unpack
 local http_request = http_request or request or (syn and syn.request) or (http and http.request)
 
