@@ -243,7 +243,7 @@ end
 
 local MEM_FILE = "hinoki_memory.txt"
 local MEM_WORLD = "_world"
-local MEM_LIMITS = { players = 50, facts = 50, turns = 8, summary = 600, ttl = 7 * 24 * 3600 }
+local MEM_LIMITS = { players = 5000, facts = 50, turns = 12, summary = 600, ttl = 31 * 24 * 3600 }
 
 Memory = { data = {}, dirty = false, lastLearn = {}, world = MEM_WORLD }
 
