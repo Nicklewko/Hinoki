@@ -525,6 +525,7 @@ function httpCall(method, url, body, headers)
         Url = url,
         Method = method,
         Headers = headers or { ["Content-Type"] = "application/json" },
+        Timeout = 360,
     }
 
     if body then
