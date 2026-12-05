@@ -531,12 +531,6 @@ local function processTask(payload)
             }
         end
 
-        print("================================")
-        print("GENERATED CODE")
-        print("================================")
-        print(source)
-        print("================================")
-
         local chunk, loadErr = loadstring(source)
         if not chunk then
             return {
@@ -571,9 +565,7 @@ local function processTask(payload)
 end
 
 --=====================================================================
---  AGENT  (bounded tool-using loop, runs entirely client-side)
---  Reuses processTask/processAction directly -- no HTTP round trip needed,
---  since the "agent" and the "client" are now the same Lua runtime.
+--  AGENT
 --=====================================================================
 
 local AGENT_ALLOWED_OPERATIONS = {
@@ -721,13 +713,11 @@ Return raw Luau source only: no Markdown fences, no explanation, no quotes.
 Agent = { busy = false, stopFlag = false }
 
 --=====================================================================
---  AGENT MEMORY  (separate from the per-player chat Memory module: this is
---  about the GAME/PROJECT, not about what any one player said in chat, so
---  !ai builds on earlier !ai findings regardless of who is asking)
+--  AGENT MEMORY 
 --=====================================================================
 
 local AGENT_MEM_FILE = "hinoki_agent_memory.txt"
-local AGENT_MEM_LIMITS = { facts = 40, remotes = 60, scripts = 60 }
+local AGENT_MEM_LIMITS = { facts = 50, remotes = 80, scripts = 80 }
 
 AgentMemory = { data = {}, dirty = false }
 
