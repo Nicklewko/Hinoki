@@ -531,6 +531,12 @@ local function processTask(payload)
             }
         end
 
+        print("================================")
+        print("GENERATED CODE")
+        print("================================")
+        print(source)
+        print("================================")
+
         local chunk, loadErr = loadstring(source)
         if not chunk then
             return {
@@ -565,7 +571,9 @@ local function processTask(payload)
 end
 
 --=====================================================================
---  AGENT
+--  AGENT  (bounded tool-using loop, runs entirely client-side)
+--  Reuses processTask/processAction directly -- no HTTP round trip needed,
+--  since the "agent" and the "client" are now the same Lua runtime.
 --=====================================================================
 
 local AGENT_ALLOWED_OPERATIONS = {
@@ -648,7 +656,11 @@ How to investigate thoroughly:
   not by any single tool call in isolation.
 - Don't repeat a step with identical parameters.
 - Only answer "done" once you could actually hand over a working deliverable
-  from what you found -- not merely "I looked at something."
+  from what you found -- not merely "I looked at something." But the reverse
+  matters just as much: once you genuinely have enough to deliver that
+  answer, say "done" right away. Do not keep investigating out of caution or
+  to "use up" available steps -- a simple goal answered correctly in 2 steps
+  is better than the same answer padded out over 6.
 
 Answer ONLY with JSON:
 {"thought":"why this step, 1-2 sentences","action":"analyze|decompile|remotespy|remote|inspect|action|code|chat|done",
@@ -665,9 +677,16 @@ buffer bytes should be read as one coherent picture, not separate facts.
 
 Structure:
 ## What the game does
-3-6 sentences, backed by the scripts you actually read. Name concrete
-functions, remote names, and values. If you have relevant project memory
-(earlier findings for this same game), build on it instead of repeating work.
+Only include this section if the goal actually asks to understand or explain
+something, or if it is genuinely needed context for the deliverable below.
+If the goal is a narrow, concrete request (e.g. "fire this remote with X",
+"give me a script that does Y") and you already have everything needed to
+satisfy it, skip this section entirely and go straight to the deliverable --
+do not pad the answer with unrequested explanation. When you do include it,
+keep it to 3-6 sentences, backed by the scripts you actually read, naming
+concrete functions, remote names, and values. If you have relevant project
+memory (earlier findings for this same game), build on it instead of
+repeating work.
 
 ## Relevant remotes
 Remote | direction | arguments | observed effect (only if you actually tested
@@ -713,11 +732,13 @@ Return raw Luau source only: no Markdown fences, no explanation, no quotes.
 Agent = { busy = false, stopFlag = false }
 
 --=====================================================================
---  AGENT MEMORY 
+--  AGENT MEMORY  (separate from the per-player chat Memory module: this is
+--  about the GAME/PROJECT, not about what any one player said in chat, so
+--  !ai builds on earlier !ai findings regardless of who is asking)
 --=====================================================================
 
 local AGENT_MEM_FILE = "hinoki_agent_memory.txt"
-local AGENT_MEM_LIMITS = { facts = 50, remotes = 80, scripts = 80 }
+local AGENT_MEM_LIMITS = { facts = 40, remotes = 60, scripts = 60 }
 
 AgentMemory = { data = {}, dirty = false }
 
@@ -949,7 +970,7 @@ function Agent.run(goal, sender, onProgress)
         goal = goal, step = 0, history = {}, findings = {}, remotes = {}, scripts = {},
         memory = AgentMemory.context(),
     }
-    local maxSteps = math.clamp(tonumber(UI.settings.agentMaxSteps) or 6, 2, 150)
+    local maxSteps = math.clamp(tonumber(UI.settings.agentMaxSteps) or 6, 2, 15)
 
     progress("investigating ...")
 
@@ -971,14 +992,16 @@ function Agent.run(goal, sender, onProgress)
 
         local action = tostring(decision.action or "chat")
 
+        local minSteps = math.clamp(tonumber(UI.settings.agentMinSteps) or 2, 1, maxSteps)
+
         if action == "done" then
-            if step >= 2 or #state.findings > 0 then break end
+            if step >= minSteps or #state.findings > 0 then break end
             action = "chat"
         end
 
         if action == "chat" then
             agentRemember(state, "chat", true, { success = true, operation = "chat" })
-            if step >= 2 then break end
+            if step >= minSteps then break end
         elseif action == "code" then
             if not UI.settings.allowCode then
                 agentRemember(state, "code", false, { success = false, error = "code execution disabled in settings" })
@@ -1031,8 +1054,16 @@ function Agent.run(goal, sender, onProgress)
 
     progress("writing the final answer ...")
 
+    local synthPrompt = AGENT_SYNTH_PROMPT
+    if not UI.settings.explainGame then
+        synthPrompt = synthPrompt
+            .. "\n\nThe user has turned off game explanations for this client: never include a "
+            .. "'What the game does' section, no matter what the goal is. Answer with only the "
+            .. "relevant remotes (if any) and the deliverable."
+    end
+
     local synth = AI.chat("coder",
-        { { role = "system", content = AGENT_SYNTH_PROMPT },
+        { { role = "system", content = synthPrompt },
           { role = "user", content = "Goal: " .. goal .. "\n\nSteps:\n" .. agentDigest(state)
               .. "\n\nFINDINGS:\n" .. agentFindingsText(state) } }, 0.3)
 
@@ -1163,4 +1194,4 @@ track(UserInputService.InputBegan:Connect(function(input, processed)
     end
 end))
 
-print("[HINOKI] Ready. No bridge, no external agent process -- everything runs in this client.")
+print("[HINOKI] Ready.")
