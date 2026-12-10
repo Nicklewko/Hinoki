@@ -9,11 +9,12 @@
 local AI_CONFIG_FILE = "hinoki_ai_config.json"
 
 AI = {
-    components = { "main_chat", "command", "player_chat", "spy", "explorer", "planner", "coder" },
+    components = { "main_chat", "player_chat", "memory", "spy", "explorer", "planner", "coder" },
     labels = {
-        main_chat = "Main chat", command = "!ai command", player_chat = "Player auto-reply",
+        main_chat = "Chat tab / !chat assistant", player_chat = "Player auto-reply",
+        memory = "Memory fact-learning (background)",
         spy = "Spy AI button", explorer = "Explorer AI button",
-        planner = "Agent planner", coder = "Agent coder / synthesis",
+        planner = "!ai agent planner", coder = "!ai agent coder / synthesis",
     },
     providerNames = { "groq", "ollama", "custom" },
     config = nil,
@@ -22,21 +23,21 @@ AI = {
 
 local DEFAULT_AI_CONFIG = {
     providers = {
-        main_chat = "groq", command = "groq", player_chat = "groq",
+        main_chat = "groq", player_chat = "groq", memory = "groq",
         spy = "groq", explorer = "groq", planner = "groq", coder = "groq",
     },
     models = {
-        main_chat = "openai/gpt-oss-20b", command = "openai/gpt-oss-20b",
-        player_chat = "openai/gpt-oss-20b", spy = "openai/gpt-oss-20b",
+        main_chat = "openai/gpt-oss-20b", player_chat = "openai/gpt-oss-20b",
+        memory = "openai/gpt-oss-20b", spy = "openai/gpt-oss-20b",
         explorer = "openai/gpt-oss-20b", planner = "openai/gpt-oss-120b", coder = "openai/gpt-oss-120b",
     },
-    fallback = true, -- on Groq failure, retry main_chat/player_chat/command on Ollama
+    fallback = true, -- on Groq failure, retry main_chat/player_chat on Ollama
     groq = { base = "https://api.groq.com/openai/v1", key = "", model = "openai/gpt-oss-20b" },
     ollama = { base = "http://127.0.0.1:11434", model = "llama3.1" },
     custom = { base = "", key = "", model = "" },
 }
 
-local FALLBACK_COMPONENTS = { main_chat = true, player_chat = true, command = true }
+local FALLBACK_COMPONENTS = { main_chat = true, player_chat = true }
 
 local function deepCopy(value)
     if type(value) ~= "table" then return value end
@@ -103,11 +104,13 @@ local function openAICompatChat(base, key, model, messages, temperature)
     local headers = { ["Content-Type"] = "application/json" }
     if key and key ~= "" then headers["Authorization"] = "Bearer " .. key end
 
+    local timeout = (UI and UI.settings and UI.settings.httpTimeout) or 90
+
     local response = httpCall("POST", base .. "/chat/completions", {
         model = model,
         messages = messages,
         temperature = temperature,
-    }, headers)
+    }, headers, timeout)
 
     if not response then return nil, "no response from " .. base end
 
@@ -139,12 +142,14 @@ local function ollamaChat(base, model, messages, temperature)
     if base == "" then base = "http://127.0.0.1:11434" end
     if model == "" then return nil, "no Ollama model configured" end
 
+    local timeout = (UI and UI.settings and UI.settings.httpTimeout) or 90
+
     local response = httpCall("POST", base .. "/api/chat", {
         model = model,
         messages = messages,
         stream = false,
         options = { temperature = temperature },
-    })
+    }, nil, timeout)
 
     if not response then
         return nil, "Ollama unreachable at " .. base .. " (is `ollama serve` running?)"
@@ -235,22 +240,28 @@ Theme.palettes = {
     solarized = { bg = Color3.fromRGB(20, 26, 28), panel = Color3.fromRGB(16, 21, 23),  bar = Color3.fromRGB(25, 33, 35),  button = Color3.fromRGB(42, 58, 60),  field = Color3.fromRGB(32, 44, 46),  row = Color3.fromRGB(22, 29, 31),  selected = Color3.fromRGB(42, 94, 90),  active = Color3.fromRGB(46, 108, 102), accent = Color3.fromRGB(60, 150, 130) },
 }
 
--- old literal -> role, built once from the dark palette (the colors authored
--- throughout the UI factories are exactly these, so an exact match is safe)
-local PALETTE_BUCKETS = {
-    { Theme.palettes.dark.bg, "bg" },
-    { Theme.palettes.dark.panel, "panel" },
-    { Theme.palettes.dark.bar, "bar" },
+-- literal color -> role. Built from EVERY palette's colors (not just dark),
+-- because an element's current BackgroundColor3 may already be whichever
+-- theme was applied last -- matching only against "dark" meant switching
+-- themes a second time silently did nothing, since nothing still had a
+-- "dark" color left to match.
+local PALETTE_BUCKETS = {}
+
+for _, palette in pairs(Theme.palettes) do
+    for role, color in pairs(palette) do
+        PALETTE_BUCKETS[#PALETTE_BUCKETS + 1] = { color, role }
+    end
+end
+
+-- a few extra one-off literals used in the UI that don't exactly match a
+-- named palette role (close variants of "bar"/"button")
+for _, extra in ipairs({
     { Color3.fromRGB(33, 35, 43), "bar" },
     { Color3.fromRGB(30, 32, 40), "bar" },
-    { Theme.palettes.dark.button, "button" },
     { Color3.fromRGB(52, 54, 64), "button" },
-    { Theme.palettes.dark.field, "field" },
-    { Theme.palettes.dark.row, "row" },
-    { Theme.palettes.dark.selected, "selected" },
-    { Theme.palettes.dark.active, "active" },
-    { Theme.palettes.dark.accent, "accent" },
-}
+}) do
+    PALETTE_BUCKETS[#PALETTE_BUCKETS + 1] = extra
+end
 
 function Theme.current()
     local name = UI and UI.settings and UI.settings.theme
