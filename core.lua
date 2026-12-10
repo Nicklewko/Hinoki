@@ -520,16 +520,22 @@ end
 --  HTTP / Bridge
 --=====================================================================
 
-function httpCall(method, url, body, headers)
+function httpCall(method, url, body, headers, timeoutSeconds)
     local options = {
         Url = url,
         Method = method,
         Headers = headers or { ["Content-Type"] = "application/json" },
-        Timeout = 360,
     }
 
     if body then
         options.Body = json_encode(body)
+    end
+
+    -- not every executor's request()/http_request() respects this field, but
+    -- the ones that do (most do) otherwise fall back to their own default,
+    -- which is often a hard ~30s -- too short for a slow AI provider reply
+    if timeoutSeconds then
+        options.Timeout = timeoutSeconds
     end
 
     local success, response = pcall(function()
@@ -725,7 +731,23 @@ local function isScriptObject(obj)
     return ok and res
 end
 
+-- a full game:GetDescendants() scan (plus getnilinstances/getloadedmodules/
+-- getscripts) is the single most expensive thing this client does, and the
+-- agent calls into decompile/search/bundle several times per run -- cache
+-- the result briefly so a 6-step !ai run doesn't rescan the whole game tree
+-- 6 times in a row (this is the main source of the per-step lag spikes).
+local scriptCache = { list = nil, at = 0 }
+local SCRIPT_CACHE_TTL = 2.5
+
+function Decompiler.invalidateCache()
+    scriptCache.list = nil
+end
+
 function Decompiler.collectScripts()
+    if scriptCache.list and (os.clock() - scriptCache.at) < SCRIPT_CACHE_TTL then
+        return scriptCache.list
+    end
+
     local list, seen = {}, {}
 
     local function add(obj)
@@ -756,6 +778,9 @@ function Decompiler.collectScripts()
             for _, scr in ipairs(getscripts()) do add(scr) end
         end)
     end
+
+    scriptCache.list = list
+    scriptCache.at = os.clock()
 
     return list
 end
@@ -1137,7 +1162,7 @@ function Decompiler.handle(query)
         end
 
         local originalLength = #source
-        local maxChars = math.clamp(tonumber(query.maxChars) or 20000, 500, 400000)
+        local maxChars = math.clamp(tonumber(query.maxChars) or 20000, 500, 200000)
         local truncated = false
         if originalLength > maxChars then
             source = source:sub(1, maxChars)
