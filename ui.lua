@@ -34,6 +34,13 @@ local SETTING_DEFAULTS = {
     apiDump = true,
     theme = "dark",
     agentMaxSteps = 6,
+    agentMinSteps = 2,
+    httpTimeout = 90,
+    chatMaxRows = 60,
+    outputMaxRows = 80,
+    memoryLearnCooldown = 20,
+    memoryLearnMinChars = 15,
+    explainGame = true,
     owner = "",
     ignoreList = "",
     personality = "You are a casual Roblox player. Reply short and friendly in the language of the message, without quotation marks.",
@@ -432,6 +439,14 @@ function UI.makeScrollText(parent, textColor)
         local height = (ok and size and size.Y or 20) + 14
         label.Size = UDim2.new(1, -10, 0, height)
         scroll.CanvasSize = UDim2.new(0, 0, 0, height + 8)
+
+        -- dragging the window smaller can leave the view scrolled past the
+        -- new (shorter) canvas, hiding the bottom of the text until the next
+        -- manual scroll -- clamp it back into range right away
+        local maxY = math.max(0, (height + 8) - scroll.AbsoluteSize.Y)
+        if scroll.CanvasPosition.Y > maxY then
+            scroll.CanvasPosition = Vector2.new(scroll.CanvasPosition.X, maxY)
+        end
     end
 
     function holder.setText(text)
@@ -439,7 +454,32 @@ function UI.makeScrollText(parent, textColor)
         holder.resize()
     end
 
-    track(scroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(holder.resize))
+    -- TextService:GetTextSize is rate-limited; a window-resize drag can fire
+    -- AbsoluteSize changes many times per second, and without this throttle
+    -- that can start silently failing mid-drag, which briefly computes the
+    -- wrong (too small) height -- exactly the "bottom of the text missing
+    -- after resizing" symptom. Collapse bursts into at most ~6 recomputes/s,
+    -- with one trailing call once the resizing has actually stopped.
+    local lastResize, pending = 0, false
+
+    local function throttledResize()
+        local now = os.clock()
+        if now - lastResize < 0.15 then
+            if not pending then
+                pending = true
+                task.delay(0.15, function()
+                    pending = false
+                    lastResize = os.clock()
+                    holder.resize()
+                end)
+            end
+            return
+        end
+        lastResize = now
+        holder.resize()
+    end
+
+    track(scroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(throttledResize))
 
     return holder
 end
@@ -466,7 +506,7 @@ function UI.log(text)
 
     local labels = UI.logLabels
     labels[#labels + 1] = line
-    while #labels > 80 do
+    while #labels > (tonumber(UI.settings.outputMaxRows) or 80) do
         local old = table.remove(labels, 1)
         if old then old:Destroy() end
     end
@@ -480,7 +520,7 @@ function UI.trimChat()
 
     table.sort(rows, function(a, b) return a.LayoutOrder < b.LayoutOrder end)
 
-    while #rows > 60 do
+    while #rows > (tonumber(UI.settings.chatMaxRows) or 60) do
         local old = table.remove(rows, 1)
         old:Destroy()
     end
@@ -522,7 +562,7 @@ function UI.applyChatFilter()
     end
 end
 
-function UI.addMessage(author, text, color, category)
+function UI.addMessage(author, text, color, category, richText)
     if not UI.built or not UI.chatList then return end
 
     category = category or chatCategory(author)
@@ -536,6 +576,7 @@ function UI.addMessage(author, text, color, category)
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top,
         TextWrapped = true,
+        RichText = richText == true,
         TextColor3 = color or Color3.fromRGB(220, 225, 235),
         Text = "[" .. author .. "] " .. tostring(text),
         LayoutOrder = UI.nextChatOrder(),
@@ -548,6 +589,49 @@ function UI.addMessage(author, text, color, category)
     UI.scrollChat()
 
     return row
+end
+
+local function richEscape(text)
+    text = tostring(text or "")
+    text = text:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+    return text
+end
+
+-- turns common markdown into Roblox RichText tags and tidies up bullets and
+-- headings, so an AI answer reads like a chat message instead of raw
+-- "## Heading" / "**bold**" markdown syntax
+function UI.formatProse(text)
+    text = richEscape(text)
+
+    text = text:gsub("%*%*(.-)%*%*", "<b>%1</b>")
+    text = text:gsub("__(.-)__", "<b>%1</b>")
+    text = text:gsub("(%s)%*([^%s*][^*]-)%*", "%1<i>%2</i>")
+    text = text:gsub("`([^`]+)`", '<font color="rgb(150,230,170)">%1</font>')
+
+    local out = {}
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+        local heading = line:match("^#+%s+(.+)$")
+        local bullet = (not heading) and line:match("^%s*[%-%*]%s+(.+)$")
+
+        if heading then
+            out[#out + 1] = '<b><font color="rgb(225,230,240)" size="16">' .. heading .. "</font></b>"
+        elseif bullet then
+            out[#out + 1] = "    •  " .. bullet
+        else
+            out[#out + 1] = line
+        end
+    end
+
+    -- collapse 3+ blank lines (common after stripping headings) down to one
+    local joined = table.concat(out, "\n")
+    joined = joined:gsub("\n\n\n+", "\n\n")
+    return joined:gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+function UI.addRichMessage(text, color)
+    local formatted = UI.formatProse(text)
+    if formatted == "" then return end
+    return UI.addMessage("ai", formatted, color or Color3.fromRGB(160, 230, 170), "ai", true)
 end
 
 function UI.addCode(header, code)
@@ -892,7 +976,7 @@ function UI.renderAnswer(text)
         else
             local trimmed = part.text:gsub("^%s+", ""):gsub("%s+$", "")
             if trimmed ~= "" then
-                UI.addMessage("ai", trimmed, Color3.fromRGB(160, 230, 170))
+                UI.addRichMessage(trimmed)
             end
         end
     end
@@ -1251,10 +1335,23 @@ function UI.buildSettingsPage(page)
     toggle("memoryEnabled", "Use player memory")
     toggle("memoryLearn", "Learn facts from messages (extra AI call)")
     toggle("chatContext", "Include recent game chat in prompt")
+    number("memoryLearnCooldown", "Fact-learning: min seconds between calls", 0, 300)
+    number("memoryLearnMinChars", "Fact-learning: min message length", 1, 200)
+
+    section("NETWORK")
+    number("httpTimeout", "AI request timeout (seconds)", 10, 300)
+
+    section("!AI AGENT")
+    number("agentMaxSteps", "!ai agent: max steps", 2, 15)
+    number("agentMinSteps", "!ai agent: min steps before it may stop", 1, 10)
+    toggle("explainGame", "!ai: always include a \"what the game does\" section")
+
+    section("CHAT WINDOW")
+    number("chatMaxRows", "Chat tab: rows kept", 10, 300)
+    number("outputMaxRows", "Output log: rows kept", 10, 300)
 
     section("APPEARANCE")
     cycle("theme", "Color theme", Theme.names)
-    number("agentMaxSteps", "!ai agent: max steps", 2, 150)
 
     section("EXPLORER")
     toggle("apiDump", "Use Roblox API dump for properties")
@@ -1586,6 +1683,17 @@ function UI.refreshMemory()
     if not UI.memList then return end
 
     local list = Memory.list()
+
+    if UI.memFilter and UI.memFilter ~= "" then
+        local filtered, needle = {}, UI.memFilter:lower()
+        for _, item in ipairs(list) do
+            if item.name:lower():find(needle, 1, true) then
+                filtered[#filtered + 1] = item
+            end
+        end
+        list = filtered
+    end
+
     local names = {}
 
     for i = #UI.memRows + 1, math.min(#list, 60) do
@@ -1655,12 +1763,33 @@ end
 function UI.buildMemoryPage(page)
     UI.memRows = {}
     UI.memNames = {}
+    UI.memFilter = ""
 
     local listFrame = mk("Frame", {
-        Size = UDim2.new(0.42, -4, 1, -28),
+        Size = UDim2.new(0.42, -4, 1, -52),
+        Position = UDim2.fromOffset(0, 24),
         BackgroundColor3 = Color3.fromRGB(18, 19, 23),
         BorderSizePixel = 0,
     }, page)
+
+    local searchBox = mk("TextBox", {
+        Size = UDim2.new(0.42, -4, 0, 20),
+        BackgroundColor3 = Color3.fromRGB(38, 40, 50),
+        BorderSizePixel = 0,
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(225, 230, 240),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        PlaceholderText = "search player ...",
+        PlaceholderColor3 = Color3.fromRGB(120, 126, 138),
+        ClearTextOnFocus = false,
+        Text = "",
+    }, page)
+
+    searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+        UI.memFilter = searchBox.Text
+        UI.refreshMemory()
+    end)
 
     UI.memList = mk("ScrollingFrame", {
         Size = UDim2.new(1, -6, 1, -6),
